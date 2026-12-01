@@ -1,9 +1,7 @@
-# Databricks notebook source
 # MAGIC %md
 # MAGIC # Data Preparation for Machine Learning
-# MAGIC **Project:** Credit card default prediction (UCI Taiwan dataset)
+
 # MAGIC
-# MAGIC **What this notebook does**
 # MAGIC 1. **Bronze**: ingest the raw CSV from a Unity Catalog Volume into Delta, untouched apart from column names and audit columns
 # MAGIC 2. **Silver**: clean undocumented codes, enforce types, de-duplicate, run data quality checks
 # MAGIC 3. **Gold**: engineer features and create a reproducible, stratified train/test split
