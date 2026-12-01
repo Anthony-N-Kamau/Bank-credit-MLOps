@@ -1,16 +1,6 @@
-# Databricks notebook source
 # MAGIC %md
-# MAGIC # Model Deployment: Batch Scoring and Real-Time Serving
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
-# MAGIC **What this notebook does**
-# MAGIC 1. Loads the **`@champion`** model from the Unity Catalog Model Registry (loading by alias, never by hard-coded version)
-# MAGIC 2. **Batch scoring:** scores all clients with `mlflow.pyfunc.spark_udf` and writes a `batch_predictions` Delta table
-# MAGIC 3. Sanity-checks the batch output against the known labels
-# MAGIC 4. **Real-time serving:** creates a Model Serving endpoint with an inference table and sends a test request
-# MAGIC
-# MAGIC **Free Edition note:** custom Model Serving endpoints may not be available. If endpoint creation fails, the notebook falls back to local `pyfunc` scoring of the same request payload, so everything still runs.
-
+# MAGIC # Model Deployment
+# MAGIC Loads the champion model, performs batch scoring, validates predictions, and tests real-time inference.
 # COMMAND ----------
 
 # MAGIC %pip install lightgbm --quiet
@@ -59,8 +49,8 @@ print(f"Decision threshold (from model version tag): {THRESHOLD:.2f}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Read the model's expected inputs from its signature
-# MAGIC The signature tells us exactly which columns the model needs, so the scoring code never drifts from the training code.
+# MAGIC ## Model Inputs
+# MAGIC Load input features from the model signature.
 
 # COMMAND ----------
 
@@ -73,11 +63,9 @@ features_df = gold.select("client_id", "split", TARGET,
                           *[F.col(c).cast("double").alias(c) for c in FEATURES])
 
 # COMMAND ----------
-
 # MAGIC %md
-# MAGIC ## Batch scoring
-# MAGIC `spark_udf` wraps the registered model as a Spark function so scoring runs in parallel over a DataFrame. If `spark_udf` is not supported in your compute environment, the fallback scores locally with pandas (30,000 rows is tiny).
-
+# MAGIC ## Batch Scoring
+# MAGIC Run batch predictions on the dataset using Spark.
 # COMMAND ----------
 
 scored = None
@@ -143,10 +131,9 @@ assert abs(batch_auc - run_auc) < 1e-3, "Batch scoring does not reproduce the tr
 print("Batch scoring reproduces the training AUC")
 
 # COMMAND ----------
-
 # MAGIC %md
-# MAGIC ## Real-time serving: build a test request
-# MAGIC Model Serving accepts JSON in the `dataframe_records` format. We build one from real rows.
+# MAGIC ## Real-Time Serving
+# MAGIC Build a test request for model inference.
 
 # COMMAND ----------
 
@@ -159,11 +146,8 @@ print(json.dumps(payload, indent=2)[:1200])
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Create the Model Serving endpoint
-# MAGIC * Serves the registered model version with **scale to zero** (no cost when idle)
-# MAGIC * Enables an **inference table**, which logs every request and response to Delta. This feeds the monitoring work in `monitoring_drift_fairness`.
-# MAGIC * Endpoints serve a **version number**, not an alias, so the promotion job later updates the endpoint when the champion changes.
-
+# MAGIC ## Model Serving Endpoint
+# MAGIC Create an endpoint for real-time inference and monitoring.
 # COMMAND ----------
 
 endpoint_created = False
@@ -254,4 +238,5 @@ print(f"Real-time serving: {'endpoint ' + ENDPOINT_NAME if endpoint_created else
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Next:** `validate_and_promote`, the automated gate that only promotes a new model to `@champion` if it beats the current one, then the Job and Asset Bundle that run the whole pipeline.
+# MAGIC ## Next Step
+# MAGIC Validate and promote the best model.
