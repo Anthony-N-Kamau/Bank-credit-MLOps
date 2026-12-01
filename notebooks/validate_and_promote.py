@@ -1,17 +1,12 @@
-# Databricks notebook source
 # MAGIC %md
 # MAGIC # Validation Gate and Model Promotion
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
 # MAGIC This notebook is the automated quality gate in the pipeline. It decides whether the newest model (`@challenger`) may replace the current production model (`@champion`).
-# MAGIC
 # MAGIC **Checks the challenger must pass**
 # MAGIC 1. Has a model signature
 # MAGIC 2. Has a decision threshold recorded
 # MAGIC 3. Test AUC above a minimum absolute level
 # MAGIC 4. Smoke test: loads from the registry and returns valid probabilities
 # MAGIC 5. **Beats the current champion's test AUC** (by at least `min_auc_improvement`)
-# MAGIC
 # MAGIC **If it passes:** `@champion` moves to the new version, the old champion keeps an `@previous_champion` alias (instant rollback), and the serving endpoint is updated.
 # MAGIC **Every decision** is appended to the `promotion_log` Delta table for auditing.
 
