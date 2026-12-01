@@ -1,9 +1,5 @@
-# Databricks notebook source
 # MAGIC %md
 # MAGIC # Model Development
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
-# MAGIC **What this notebook does**
 # MAGIC 1. Loads `gold_features` and builds train / validation / test sets (test is never touched until the end)
 # MAGIC 2. Trains a **baseline logistic regression** (tracked with MLflow autologging)
 # MAGIC 3. Tunes a **LightGBM** model with a random search, one nested MLflow run per trial
@@ -11,7 +7,7 @@
 # MAGIC 5. Evaluates on the test set: AUC, PR-AUC, KS, Brier score, confusion matrix
 # MAGIC 6. Explains the model with **SHAP**
 # MAGIC 7. Logs the model with a signature and registers it in the **Unity Catalog Model Registry**
-# MAGIC
+
 # MAGIC **Fairness note:** `sex` and `age_band` are excluded from the model inputs. They are used only for the audit in `monitoring_drift_fairness`.
 
 # COMMAND ----------
