@@ -182,10 +182,3 @@ Bank-credit-MLOps/
    databricks bundle deploy -t dev
    databricks bundle run credit_default_pipeline -t dev
    ```
-
-
-## Possible next steps
-- Bootstrap confidence intervals for the fairness metrics, and retrain without `age` to compare.
-- Replace the synthetic drift scenarios with a time-based split on real production data.
-- Add a CI workflow (GitHub Actions) that validates the bundle on every pull request.
-- Calibrate the cost matrix from real loss data and add probability calibration.
