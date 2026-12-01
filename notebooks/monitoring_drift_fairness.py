@@ -1,4 +1,3 @@
-# Databricks notebook source
 # MAGIC %md
 # MAGIC # Advanced MLOps: Drift Monitoring, Retraining Trigger and Fairness Audit
 # MAGIC **Project:** Credit card default prediction
