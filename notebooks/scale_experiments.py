@@ -1,10 +1,6 @@
-# Databricks notebook source
 # MAGIC %md
 # MAGIC # Machine Learning at Scale
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
 # MAGIC The real dataset has only 30,000 rows. To show how the platform behaves at scale, this notebook **replicates it to millions of rows** (with random noise so rows are not exact copies) and benchmarks single-node against distributed approaches.
-# MAGIC
 # MAGIC | Experiment | Single-node / baseline | Distributed / optimised |
 # MAGIC |---|---|---|
 # MAGIC | Storage layout | Unclustered Delta table | **Liquid clustering + OPTIMIZE** |
