@@ -79,7 +79,5 @@ databricks bundle run credit_default_pipeline -t dev
 
 ## Good to know
 
-- The data is old and from one country, so this is a demonstration, not a real credit policy.
 - The drift tests and the 3 million row data are simulated.
 - The 5 to 1 cost ratio is an assumption.
-- A live endpoint was not created on Databricks Free Edition. The notebook scores the same request locally instead, and the endpoint code is included but untested here.
