@@ -1,21 +1,7 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # Machine Learning at Scale
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
-# MAGIC The real dataset has only 30,000 rows. To show how the platform behaves at scale, this notebook **replicates it to millions of rows** (with random noise so rows are not exact copies) and benchmarks single-node against distributed approaches.
-# MAGIC
-# MAGIC | Experiment | Single-node / baseline | Distributed / optimised |
-# MAGIC |---|---|---|
-# MAGIC | Storage layout | Unclustered Delta table | **Liquid clustering + OPTIMIZE** |
-# MAGIC | Batch scoring | pandas on the driver | **pandas UDF** across Spark |
-# MAGIC | Model training | scikit-learn | **Spark ML** |
-# MAGIC | Hyperparameter search | Sequential loop | **Parallel trials with `mapInPandas`** |
-# MAGIC | Many models | | **One model per segment with `applyInPandas`** |
-# MAGIC
-# MAGIC **Important:** the scaled data is synthetic and exists only for benchmarking. It says nothing about model quality.
-# MAGIC
-# MAGIC **Free Edition tip:** start with `scale_factor = 100` (3 million rows). Raise it only if everything runs smoothly. Every timing is saved to a Delta table and to MLflow.
+# MAGIC Benchmarks single-node vs distributed approaches on synthetic data. `scale_factor` 100 = 3 million rows.
 
 # COMMAND ----------
 
@@ -29,6 +15,7 @@ dbutils.library.restartPython()
 
 # MAGIC %md
 # MAGIC ## Configuration
+# MAGIC Settings and timing helpers.
 
 # COMMAND ----------
 
@@ -56,6 +43,9 @@ MODEL_NAME = f"{CATALOG}.{SCHEMA}.default_model"
 MODEL_URI = f"models:/{MODEL_NAME}@champion"
 TARGET = "default_next_month"
 SEED = 42
+NOISE_SCALE = 0.05
+ID_STRIDE = 1_000_000  # client_id offset per replica
+QUERY_ID_RANGE = (5_000_000, 5_029_999)  # client_id slice of one replica
 
 mlflow.set_registry_uri("databricks-uc")
 user = spark.sql("SELECT current_user()").collect()[0][0]
@@ -63,12 +53,14 @@ mlflow.set_experiment(f"/Users/{user}/credit_default")
 
 results = []
 
-def timed(fn):
+def timed(fn) -> tuple:
+    """Run `fn` and return (result, seconds)."""
     start = time.perf_counter()
     out = fn()
     return out, time.perf_counter() - start
 
-def record(experiment, approach, rows, seconds, note=""):
+def record(experiment: str, approach: str, rows: int, seconds: float, note: str = "") -> None:
+    """Store and print one benchmark result."""
     results.append({"experiment": experiment, "approach": approach, "rows": int(rows),
                     "seconds": round(float(seconds), 2), "note": note})
     print(f"[{experiment}] {approach}: {seconds:.1f}s  ({rows:,} rows) {note}")
@@ -78,7 +70,8 @@ print(f"Scale factor {SCALE_FACTOR} -> about {30000 * SCALE_FACTOR:,} rows")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Load the champion model and its feature list
+# MAGIC ## Champion model
+# MAGIC Load the model and its feature list.
 
 # COMMAND ----------
 
@@ -90,23 +83,25 @@ print(f"{len(FEATURES)} features; model type: {type(lgbm_model).__name__}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Create the scaled dataset
-# MAGIC Cross-join the 30,000 rows with `scale_factor` replicas, give each row a new unique `client_id`, and add 5% multiplicative noise to continuous columns (the first replica keeps the original values). The data is then **shuffled** before writing so the table behaves like randomly arriving data.
+# MAGIC ## Scaled dataset
+# MAGIC Replicate the data with noise and shuffle it.
 
 # COMMAND ----------
 
+# Columns that get noise
 CONTINUOUS = [c for c in FEATURES if c.startswith(("bill_amt", "pay_amt")) or c in
               ["limit_bal", "avg_bill", "avg_pay_amt", "util_ratio", "avg_util_ratio",
                "pay_to_bill_ratio", "bill_trend"]]
 
+# One copy of the data per replica
 replicas = F.broadcast(spark.range(SCALE_FACTOR).withColumnRenamed("id", "replica"))
 scaled = (spark.table(GOLD).crossJoin(replicas)
-          .withColumn("client_id", F.col("client_id").cast("long") + F.col("replica") * 1_000_000))
+          .withColumn("client_id", F.col("client_id").cast("long") + F.col("replica") * ID_STRIDE))
 
 for i, c in enumerate(CONTINUOUS):
     scaled = scaled.withColumn(
         c, F.when(F.col("replica") == 0, F.col(c))
-            .otherwise(F.col(c) * (1 + 0.05 * F.randn(100 + i))))
+            .otherwise(F.col(c) * (1 + NOISE_SCALE * F.randn(100 + i))))
 
 scaled = (scaled
           .select("client_id", "split", TARGET, *[F.col(c).cast("double").alias(c) for c in FEATURES])
@@ -120,8 +115,8 @@ record("data generation", "spark write", N_ROWS, secs, "replicate, add noise, sh
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Experiment 1: storage layout (liquid clustering + OPTIMIZE)
-# MAGIC The same selective query (one slice of `client_id` values) is run on a randomly ordered table and on a **liquid clustered** copy. Clustering lets Delta skip files that cannot contain the requested ids.
+# MAGIC ## Experiment 1: storage layout
+# MAGIC Same query on an unclustered vs a liquid clustered table.
 
 # COMMAND ----------
 
@@ -130,13 +125,15 @@ _, secs = timed(lambda: (
     spark.sql(f"OPTIMIZE {SCALED}")))
 record("table build", "liquid clustering + OPTIMIZE", N_ROWS, secs, "one-off cost")
 
-lo, hi = 5_000_000, 5_029_999
+lo, hi = QUERY_ID_RANGE
 
-def selective_query(table):
+def selective_query(table: str) -> list:
+    """Count rows and average the limit for one client_id slice."""
     return spark.sql(f"SELECT COUNT(*) AS c, AVG(limit_bal) AS a FROM {table} "
                      f"WHERE client_id BETWEEN {lo} AND {hi}").collect()
 
-def best_of(table, runs=3):
+def best_of(table: str, runs: int = 3) -> float:
+    """Fastest of `runs` query timings, in seconds."""
     times = []
     for _ in range(runs):
         _, s = timed(lambda: selective_query(table))
@@ -150,12 +147,12 @@ record("selective query", "liquid clustering", N_ROWS, best_of(SCALED), "best of
 
 # MAGIC %md
 # MAGIC ## Experiment 2: batch scoring
-# MAGIC * **Single-node:** pull everything to the driver as pandas and call `predict_proba`
-# MAGIC * **Distributed:** a pandas UDF scores batches in parallel on the Spark workers; results are written with the `noop` sink so only compute time is measured
+# MAGIC Driver-side pandas vs a pandas UDF.
 
 # COMMAND ----------
 
 def score_single_node():
+    """Collect to pandas and score on the driver."""
     pdf = spark.table(SCALED).select(*FEATURES).toPandas()
     return lgbm_model.predict_proba(pdf[FEATURES])[:, 1]
 
@@ -167,9 +164,11 @@ except Exception as e:
 
 @F.pandas_udf("double")
 def score_udf(batch: pd.DataFrame) -> pd.Series:
+    """Score one batch of rows with the LightGBM model."""
     return pd.Series(lgbm_model.predict_proba(batch[FEATURES])[:, 1])
 
 def score_distributed():
+    """Score across Spark tasks without storing the output."""
     (spark.table(SCALED)
      .select("client_id", score_udf(F.struct(*FEATURES)).alias("p"))
      .write.format("noop").mode("overwrite").save())
@@ -185,14 +184,15 @@ sample_pdf = sample.toPandas()
 single = lgbm_model.predict_proba(sample_pdf[FEATURES])[:, 1]
 dist = (sample.select("client_id", score_udf(F.struct(*FEATURES)).alias("p"))
         .toPandas().set_index("client_id").loc[sample_pdf["client_id"], "p"].values)
-assert np.allclose(single, dist, atol=1e-9), "Distributed scoring differs from single-node!"
+if not np.allclose(single, dist, atol=1e-9):
+    raise ValueError("Distributed scoring differs from single-node!")
 print("Distributed and single-node predictions match")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Experiment 3: model training (logistic regression)
-# MAGIC The same algorithm trained with scikit-learn on one node and with Spark ML across the cluster. If Spark ML is not available on your compute, the failure is recorded instead of crashing the notebook.
+# MAGIC ## Experiment 3: training
+# MAGIC scikit-learn vs Spark ML logistic regression.
 
 # COMMAND ----------
 
@@ -232,8 +232,8 @@ except Exception as e:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Experiment 4: parallel hyperparameter search
-# MAGIC Sixteen LightGBM configurations are trained with equal work each (300 trees, no early stopping). The sequential loop uses every core of one machine; the parallel version gives each trial to a Spark task using one core, so the speedup depends on how many workers serverless provides.
+# MAGIC ## Experiment 4: hyperparameter search
+# MAGIC Sequential vs parallel `mapInPandas` trials.
 
 # COMMAND ----------
 
@@ -242,6 +242,7 @@ Xb = base_pdf[FEATURES].astype("float64").values
 yb = base_pdf[TARGET].astype(int).values
 X_tr, X_va, y_tr, y_va = train_test_split(Xb, yb, test_size=0.2, stratify=yb, random_state=SEED)
 
+# Random LightGBM configurations
 rng = np.random.default_rng(SEED)
 N_TRIALS = 16
 configs = pd.DataFrame({
@@ -253,7 +254,8 @@ configs = pd.DataFrame({
     "colsample_bytree": rng.uniform(0.6, 1.0, N_TRIALS),
 })
 
-def run_trial(row, n_jobs):
+def run_trial(row: pd.Series, n_jobs: int) -> float:
+    """Train one configuration and return its validation AUC."""
     m = lgb.LGBMClassifier(
         n_estimators=300, num_leaves=int(row["num_leaves"]), learning_rate=float(row["learning_rate"]),
         min_child_samples=int(row["min_child_samples"]), subsample=float(row["subsample"]),
@@ -263,17 +265,20 @@ def run_trial(row, n_jobs):
     return float(roc_auc_score(y_va, m.predict_proba(X_va)[:, 1]))
 
 def sequential_search():
+    """Run all trials one after another."""
     return [(int(r["trial"]), run_trial(r, -1)) for _, r in configs.iterrows()]
 
 seq_out, secs = timed(sequential_search)
 record("hyperparameter search", "sequential", N_TRIALS, secs, f"{N_TRIALS} trials; rows = trials")
 
 def tune_batch(iterator):
+    """Run the trials in each Spark partition."""
     for pdf in iterator:
         rows = [(int(r["trial"]), run_trial(r, 1)) for _, r in pdf.iterrows()]
         yield pd.DataFrame(rows, columns=["trial", "val_auc"])
 
 def parallel_search():
+    """Run all trials in parallel with Spark."""
     sdf = spark.createDataFrame(configs).repartition(N_TRIALS)
     return sdf.mapInPandas(tune_batch, "trial long, val_auc double").toPandas()
 
@@ -285,12 +290,13 @@ print(f"Best val AUC  sequential: {max(a for _, a in seq_out):.4f}  parallel: {p
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Experiment 5: one model per segment with `applyInPandas`
-# MAGIC The "many models" pattern: split the data by `education` and `marriage` and train an independent LightGBM model per group in parallel. Useful when each customer segment deserves its own model.
+# MAGIC ## Experiment 5: many models
+# MAGIC One LightGBM model per segment with `applyInPandas`.
 
 # COMMAND ----------
 
 def train_segment(pdf: pd.DataFrame) -> pd.DataFrame:
+    """Train one model for a segment and report its test AUC."""
     import time as _t
     import lightgbm as _lgb
     from sklearn.metrics import roc_auc_score as _auc
@@ -313,6 +319,7 @@ def train_segment(pdf: pd.DataFrame) -> pd.DataFrame:
 seg_schema = "education double, marriage double, n_rows long, test_auc double, train_seconds double"
 
 def many_models():
+    """Train one model per education and marriage group."""
     return (spark.table(SCALED).select("split", TARGET, *FEATURES)
             .groupBy("education", "marriage")
             .applyInPandas(train_segment, seg_schema).toPandas())
@@ -326,7 +333,7 @@ display(seg_pdf.sort_values(["education", "marriage"]))
 
 # MAGIC %md
 # MAGIC ## Results
-# MAGIC `speedup` compares each approach with the first approach listed for the same experiment (the baseline).
+# MAGIC `speedup` is relative to the first approach of each experiment.
 
 # COMMAND ----------
 
@@ -338,7 +345,6 @@ display(res)
 
 # COMMAND ----------
 
-# Save the benchmarks to Delta and MLflow
 (spark.createDataFrame(res.fillna({"seconds": -1.0}))
  .withColumn("scale_factor", F.lit(SCALE_FACTOR))
  .withColumn("recorded_at", F.current_timestamp())
@@ -358,14 +364,9 @@ print(f"Saved benchmarks to {BENCH_TABLE} and MLflow")
 
 # MAGIC %md
 # MAGIC ## Clean up (optional)
-# MAGIC The scaled tables are large. Uncomment to remove them once you have your screenshots. Keep `scale_benchmarks`, which is tiny.
+# MAGIC Drop the large scaled tables.
 
 # COMMAND ----------
 
 # spark.sql(f"DROP TABLE IF EXISTS {SCALED_RAW}")
 # spark.sql(f"DROP TABLE IF EXISTS {SCALED}")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC **Next:** `monitoring_drift_fairness`, which simulates data drift, computes PSI and KS drift metrics, audits fairness by sex and age band, and sets up the retraining trigger.

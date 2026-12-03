@@ -1,19 +1,7 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Advanced MLOps: Drift Monitoring, Retraining Trigger and Fairness Audit
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
-# MAGIC **What this notebook does**
-# MAGIC 1. **Simulates production drift** (stable, moderate and severe economic stress) by changing raw customer behaviour and recomputing the engineered features
-# MAGIC 2. Computes **PSI** and **KS** drift metrics per feature and for the model score (these work without labels)
-# MAGIC 3. Tracks **model performance** per scenario against the champion's baseline
-# MAGIC 4. Applies a **retraining trigger** rule and can optionally start the pipeline Job
-# MAGIC 5. Audits **fairness** by sex and age band
-# MAGIC 6. Shows **lineage** from raw data to model, and optionally creates a Lakehouse Monitor
-# MAGIC
-# MAGIC **Output tables** (`bank_mlops.credit`): `drift_metrics`, `monitoring_metrics`, `retraining_triggers`, `fairness_audit`
-# MAGIC
-# MAGIC **PSI guide:** below 0.10 stable, 0.10 to 0.25 moderate shift, above 0.25 significant shift.
+# MAGIC # Drift Monitoring and Fairness
+# MAGIC Simulate drift, compute PSI and KS, apply a retraining rule and audit fairness.
 
 # COMMAND ----------
 
@@ -27,6 +15,7 @@ dbutils.library.restartPython()
 
 # MAGIC %md
 # MAGIC ## Configuration
+# MAGIC Settings, retraining thresholds and the champion model.
 
 # COMMAND ----------
 
@@ -57,6 +46,10 @@ SEED = 42
 PSI_SIGNIFICANT = 0.25
 MIN_FEATURES_DRIFTED = 3
 MAX_AUC_DROP = 0.03
+PSI_MODERATE = 0.10
+# Fairness review thresholds
+DISPARATE_IMPACT_MIN = 0.80
+TPR_GAP_MAX = 0.10
 
 mlflow.set_registry_uri("databricks-uc")
 client = MlflowClient()
@@ -74,9 +67,8 @@ print(f"Champion version {champion.version} | baseline test AUC {BASELINE_AUC:.4
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Reference and production data
-# MAGIC * **Reference:** the training split, which is what the model learned from
-# MAGIC * **"Production":** the test split, which we then distort to simulate drift
+# MAGIC ## Data
+# MAGIC Reference is the train split; production is the test split.
 
 # COMMAND ----------
 
@@ -84,7 +76,8 @@ gold_pdf = spark.table(GOLD).toPandas()
 reference = gold_pdf[gold_pdf["split"] == "train"].reset_index(drop=True)
 production_base = gold_pdf[gold_pdf["split"] == "test"].reset_index(drop=True)
 
-def score(df):
+def score(df: pd.DataFrame) -> np.ndarray:
+    """Probability of default for each row."""
     return np.asarray(loaded.predict(df[FEATURES].astype("float64")), dtype=float)
 
 reference_scores = score(reference)
@@ -93,8 +86,8 @@ print(f"reference={len(reference):,} rows  production base={len(production_base)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Recompute engineered features
-# MAGIC When raw behaviour changes, the engineered features must change consistently. This pandas function mirrors the logic in `data_prep`, and the assertion proves it reproduces the stored values.
+# MAGIC ## Feature recomputation
+# MAGIC Rebuild engineered features after raw data changes.
 
 # COMMAND ----------
 
@@ -102,7 +95,8 @@ PAY = [f"pay_{i}" for i in range(1, 7)]
 BILL = [f"bill_amt{i}" for i in range(1, 7)]
 PAYAMT = [f"pay_amt{i}" for i in range(1, 7)]
 
-def engineer(df):
+def engineer(df: pd.DataFrame) -> pd.DataFrame:
+    """Recompute the engineered features from the raw columns."""
     out = df.copy()
     limit = out["limit_bal"].clip(lower=1.0)
     out["avg_bill"] = out[BILL].mean(axis=1)
@@ -120,30 +114,29 @@ engineered_cols = ["avg_bill", "avg_pay_amt", "util_ratio", "avg_util_ratio", "p
                    "avg_delay", "max_delay", "months_delayed", "bill_trend"]
 recomputed = engineer(production_base)
 for c in engineered_cols:
-    assert np.allclose(recomputed[c].astype(float), production_base[c].astype(float), atol=1e-6), f"Mismatch in {c}"
+    if not np.allclose(recomputed[c].astype(float), production_base[c].astype(float), atol=1e-6):
+        raise ValueError(f"Mismatch in {c}")
 print("Feature recomputation matches the stored gold features")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Simulate drift scenarios
-# MAGIC | Scenario | What changes |
-# MAGIC |---|---|
-# MAGIC | `stable` | Nothing. A control, to confirm the monitors stay quiet |
-# MAGIC | `moderate` | 20% of clients slip one month later on recent payments; bills +10%; payments -10%; limits -5% |
-# MAGIC | `severe` | 40% slip one to two months later; bills +30%; payments -30%; limits -15% |
-# MAGIC
-# MAGIC Labels are left unchanged, so performance metrics only show the effect of **input** drift. Drift metrics like PSI do not need labels, which is exactly why they are used in production where labels arrive weeks later.
+# MAGIC ## Drift scenarios
+# MAGIC `stable`, `moderate` and `severe`. Labels are unchanged.
 
 # COMMAND ----------
 
-def apply_drift(df, share_late, extra_delay, bill_mult, pay_mult, limit_mult, seed):
+def apply_drift(df: pd.DataFrame, share_late: float, extra_delay: int, bill_mult: float,
+                pay_mult: float, limit_mult: float, seed: int) -> pd.DataFrame:
+    """Simulate stress: later payments, higher bills, lower payments and limits."""
     rng = np.random.default_rng(seed)
     out = df.copy()
+    # Pick the clients who pay later
     late = rng.random(len(out)) < share_late
     for i, col in enumerate(PAY):
         bump = extra_delay if i < 3 else max(extra_delay - 1, 0)   # recent months hit hardest
         out[col] = np.clip(out[col].astype(float) + late * bump, -2, 8)
+    # Scale bills, payments and limits
     out[BILL] = out[BILL].astype(float) * bill_mult
     out[PAYAMT] = out[PAYAMT].astype(float) * pay_mult
     out["limit_bal"] = out["limit_bal"].astype(float) * limit_mult
@@ -160,11 +153,13 @@ print({name: round(float(s.mean()), 4) for name, s in scenario_scores.items()}, 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Drift metrics: PSI and KS per feature and for the model score
+# MAGIC ## Drift metrics
+# MAGIC PSI and KS per feature and for the model score.
 
 # COMMAND ----------
 
-def psi(reference_values, current_values, bins=10):
+def psi(reference_values, current_values, bins: int = 10) -> float:
+    """Population Stability Index between a reference and a current sample."""
     ref = np.asarray(reference_values, dtype=float)
     cur = np.asarray(current_values, dtype=float)
     if len(np.unique(ref)) <= bins:                      # discrete feature: one bin per value
@@ -179,9 +174,11 @@ def psi(reference_values, current_values, bins=10):
     r, c_ = np.clip(r, 1e-4, None), np.clip(c_, 1e-4, None)
     return float(np.sum((c_ - r) * np.log(c_ / r)))
 
-def psi_status(value):
-    return "significant" if value > PSI_SIGNIFICANT else ("moderate" if value > 0.10 else "stable")
+def psi_status(value: float) -> str:
+    """Label a PSI value as stable, moderate or significant."""
+    return "significant" if value > PSI_SIGNIFICANT else ("moderate" if value > PSI_MODERATE else "stable")
 
+# PSI and KS for every feature and for the model score
 rows = []
 for name, df in scenarios.items():
     for feat in FEATURES:
@@ -213,8 +210,8 @@ display(drift_pdf[drift_pdf["scenario"] == "severe"].sort_values("psi", ascendin
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Model performance per scenario
-# MAGIC The champion's test AUC is the baseline. Compare how the share of clients flagged for review moves, because that changes business outcomes even when ranking quality (AUC) holds up.
+# MAGIC ## Performance by scenario
+# MAGIC AUC and flag rate against the champion baseline.
 
 # COMMAND ----------
 
@@ -240,10 +237,7 @@ display(perf_pdf.round(4))
 
 # MAGIC %md
 # MAGIC ## Retraining trigger
-# MAGIC Retraining is recommended when **any** of these holds:
-# MAGIC * at least `MIN_FEATURES_DRIFTED` features have PSI above 0.25
-# MAGIC * the model score itself has PSI above 0.25
-# MAGIC * AUC has dropped by more than `MAX_AUC_DROP` from the baseline
+# MAGIC Retrain on 3+ drifted features, score PSI above 0.25 or an AUC drop above 0.03.
 
 # COMMAND ----------
 
@@ -277,8 +271,8 @@ display(trig_pdf.round(4))
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Optionally start the pipeline Job
-# MAGIC Set the `trigger_retrain` widget to `true` to run the pipeline automatically when the **severe** scenario triggers. The pipeline retrains, the validation gate decides on promotion, and batch scoring refreshes. It is off by default so it never starts a run by surprise.
+# MAGIC ### Start the Job (optional)
+# MAGIC Runs the pipeline if the `trigger_retrain` widget is `true`.
 
 # COMMAND ----------
 
@@ -304,8 +298,8 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Alert on the trigger table (set up once in the UI)
-# MAGIC In the **SQL editor**, save this query, then go to **Alerts**, create an alert on it, set the condition to "row count above 0" and add yourself as the recipient:
+# MAGIC ### Alert query
+# MAGIC Save in the SQL editor, then create an alert on it (row count above 0):
 # MAGIC ```sql
 # MAGIC SELECT scenario, reasons, computed_at
 # MAGIC FROM bank_mlops.credit.retraining_triggers
@@ -316,13 +310,8 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Fairness audit by sex and age band
-# MAGIC `sex` and `age_band` were **not** model inputs, but a model can still treat groups differently through correlated features, and `age` is a model input. We score the **test split** with the champion and compare outcomes per group at the business threshold.
-# MAGIC
-# MAGIC * **Flag rate:** share of clients predicted to default (these would be declined or reviewed)
-# MAGIC * **Approval rate:** 1 minus the flag rate
-# MAGIC * **TPR (recall):** share of real defaulters caught. **FPR:** share of good clients wrongly flagged
-# MAGIC * **Disparate impact ratio:** a group's approval rate divided by the highest group's. Below 0.80 is the common "four-fifths" warning level
+# MAGIC ## Fairness audit
+# MAGIC Outcomes by sex and age band at the business threshold.
 
 # COMMAND ----------
 
@@ -331,7 +320,8 @@ test_pdf["score"] = score(test_pdf)
 test_pdf["flagged"] = (test_pdf["score"] >= THRESHOLD).astype(int)
 test_pdf["sex_label"] = test_pdf["sex"].map({1: "male", 2: "female"})
 
-def group_metrics(g):
+def group_metrics(g: pd.DataFrame) -> pd.Series:
+    """Approval, error and ranking metrics for one group."""
     y, f, s = g[TARGET].astype(int), g["flagged"], g["score"]
     tp, fp = int(((f == 1) & (y == 1)).sum()), int(((f == 1) & (y == 0)).sum())
     fn, tn = int(((f == 0) & (y == 1)).sum()), int(((f == 0) & (y == 0)).sum())
@@ -346,6 +336,7 @@ def group_metrics(g):
         "auc": roc_auc_score(y, s) if y.nunique() > 1 else np.nan,
     })
 
+# Group metrics and fairness gaps for each attribute
 fair_frames = []
 for attr in ["sex_label", "age_band"]:
     m = test_pdf.groupby(attr).apply(group_metrics).reset_index().rename(columns={attr: "group"})
@@ -353,7 +344,7 @@ for attr in ["sex_label", "age_band"]:
     m["disparate_impact_ratio"] = m["approval_rate"] / m["approval_rate"].max()
     m["tpr_gap_vs_max"] = m["tpr"].max() - m["tpr"]
     m["fpr_gap_vs_min"] = m["fpr"] - m["fpr"].min()
-    m["review_flag"] = (m["disparate_impact_ratio"] < 0.80) | (m["tpr_gap_vs_max"] > 0.10)
+    m["review_flag"] = (m["disparate_impact_ratio"] < DISPARATE_IMPACT_MIN) | (m["tpr_gap_vs_max"] > TPR_GAP_MAX)
     fair_frames.append(m)
 
 fair_pdf = pd.concat(fair_frames, ignore_index=True)
@@ -369,16 +360,8 @@ display(fair_pdf.round(3))
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Reading the fairness results (for your README)
-# MAGIC * Flag-rate gaps partly reflect **real differences in default rates** between groups in this dataset. They are a prompt to investigate, not proof of bias.
-# MAGIC * `review_flag = true` means a group is below the 0.80 disparate impact level or has a TPR gap above 0.10.
-# MAGIC * **Limitations:** one historical Taiwanese dataset from 2005, only two protected attributes, small groups for the oldest ages, and no causal analysis. A real lender would also need legal review, since fair-lending rules differ by country.
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Lineage and governance
-# MAGIC Unity Catalog records lineage automatically. For the visual graph, open **Catalog → bank_mlops → credit → gold_features → Lineage** and click **See lineage graph**. Take a screenshot for your README. The query below lists the same relationships as data, if system tables are available in your workspace.
+# MAGIC ## Lineage
+# MAGIC Query lineage from system tables, if available.
 
 # COMMAND ----------
 
@@ -397,7 +380,7 @@ except Exception as e:
 
 # MAGIC %md
 # MAGIC ## Optional: Lakehouse Monitoring
-# MAGIC Databricks' built-in monitor profiles a table and writes drift and quality dashboards. It may not be available on Free Edition, so this is optional and wrapped in a try block. Set the `create_lakehouse_monitor` widget to `true` to attempt it.
+# MAGIC Only if the widget is `true`; may be unavailable on Free Edition.
 
 # COMMAND ----------
 
@@ -422,6 +405,7 @@ else:
 
 # MAGIC %md
 # MAGIC ## Summary
+# MAGIC Output tables.
 
 # COMMAND ----------
 
@@ -430,8 +414,3 @@ print("Quality:   bank_mlops.credit.monitoring_metrics (AUC and flag rate per sc
 print("Trigger:   bank_mlops.credit.retraining_triggers")
 print("Fairness:  bank_mlops.credit.fairness_audit")
 display(trig_pdf.round(3))
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC **Project notebooks complete.** Remaining: deploy the Job with the Asset Bundle, then write the README with the architecture diagram, results tables, screenshots and glossary.

@@ -1,18 +1,7 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # Model Development
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
-# MAGIC **What this notebook does**
-# MAGIC 1. Loads `gold_features` and builds train / validation / test sets (test is never touched until the end)
-# MAGIC 2. Trains a **baseline logistic regression** (tracked with MLflow autologging)
-# MAGIC 3. Tunes a **LightGBM** model with a random search, one nested MLflow run per trial
-# MAGIC 4. Picks a **decision threshold from a business cost matrix** (a missed defaulter costs more than a false alarm)
-# MAGIC 5. Evaluates on the test set: AUC, PR-AUC, KS, Brier score, confusion matrix
-# MAGIC 6. Explains the model with **SHAP**
-# MAGIC 7. Logs the model with a signature and registers it in the **Unity Catalog Model Registry**
-# MAGIC
-# MAGIC **Fairness note:** `sex` and `age_band` are excluded from the model inputs. They are used only for the audit in `monitoring_drift_fairness`.
+# MAGIC Baseline, tuned LightGBM, cost-based threshold, SHAP and model registration.
 
 # COMMAND ----------
 
@@ -26,6 +15,7 @@ dbutils.library.restartPython()
 
 # MAGIC %md
 # MAGIC ## Configuration
+# MAGIC Settings, cost matrix and excluded columns.
 
 # COMMAND ----------
 
@@ -58,11 +48,16 @@ MODEL_NAME = f"{CATALOG}.{SCHEMA}.default_model"
 TARGET = "default_next_month"
 SEED = 42
 
-# Business cost matrix (relative units): missing a defaulter is 5x worse than a false alarm
+# Cost matrix: a missed defaulter costs 5x a false alarm
 COST_FN = 5.0
 COST_FP = 1.0
 
 N_TRIALS = 10
+VAL_FRACTION = 0.2
+MAX_TREES = 1000
+EARLY_STOPPING_ROUNDS = 50
+SHAP_SAMPLE_SIZE = 2000
+THRESHOLD_GRID = np.arange(0.05, 0.95, 0.01)
 
 # Columns that must NOT be model inputs
 EXCLUDE = ["client_id", "split", TARGET, "sex", "age_band"]
@@ -77,11 +72,12 @@ print(f"Experiment: {EXPERIMENT}\nModel: {MODEL_NAME}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Load data and split
-# MAGIC The `split` column was created in `data_prep` (stratified, seed 42). We carve a validation set out of the training rows for early stopping and threshold selection.
+# MAGIC ## Data split
+# MAGIC Train, validation and test sets.
 
 # COMMAND ----------
 
+# Load features and build the train, validation and test sets
 pdf = spark.table(GOLD).toPandas()
 
 FEATURES = [c for c in pdf.columns if c not in EXCLUDE]
@@ -94,7 +90,7 @@ X_trainval = train_all[FEATURES].astype("float64")
 y_trainval = train_all[TARGET].astype(int)
 
 X_train, X_val, y_train, y_val = train_test_split(
-    X_trainval, y_trainval, test_size=0.2, stratify=y_trainval, random_state=SEED)
+    X_trainval, y_trainval, test_size=VAL_FRACTION, stratify=y_trainval, random_state=SEED)
 
 X_test = test[FEATURES].astype("float64")
 y_test = test[TARGET].astype(int)
@@ -106,23 +102,28 @@ print(f"default rate  train={y_train.mean():.3f}  val={y_val.mean():.3f}  test={
 
 # MAGIC %md
 # MAGIC ## Helper functions
+# MAGIC Metrics and threshold selection.
 
 # COMMAND ----------
 
-def ks_statistic(y_true, y_score):
+def ks_statistic(y_true, y_score) -> float:
+    """Largest gap between the true and false positive rates."""
     fpr, tpr, _ = roc_curve(y_true, y_score)
     return float(np.max(tpr - fpr))
 
-def expected_cost(y_true, y_pred):
-    tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+def expected_cost(y_true, y_pred) -> float:
+    """Total cost of false negatives and false positives."""
+    _, fp, fn, _ = confusion_matrix(y_true, y_pred).ravel()
     return float(fn * COST_FN + fp * COST_FP)
 
-def best_threshold(y_true, y_score):
-    grid = np.arange(0.05, 0.95, 0.01)
+def best_threshold(y_true, y_score) -> float:
+    """Threshold with the lowest expected cost."""
+    grid = THRESHOLD_GRID
     costs = [expected_cost(y_true, (y_score >= t).astype(int)) for t in grid]
     return float(grid[int(np.argmin(costs))])
 
-def score_metrics(y_true, y_score, prefix):
+def score_metrics(y_true, y_score, prefix: str) -> dict:
+    """AUC, PR-AUC, KS and Brier score, keyed with `prefix`."""
     return {
         f"{prefix}_auc": float(roc_auc_score(y_true, y_score)),
         f"{prefix}_pr_auc": float(average_precision_score(y_true, y_score)),
@@ -133,14 +134,14 @@ def score_metrics(y_true, y_score, prefix):
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Baseline: logistic regression
-# MAGIC A simple, interpretable benchmark. If the boosted model cannot beat this clearly, it is not worth the complexity.
+# MAGIC ## Baseline
+# MAGIC Logistic regression benchmark.
 
 # COMMAND ----------
 
 mlflow.sklearn.autolog(log_models=False, silent=True)
 
-with mlflow.start_run(run_name="logreg_baseline") as base_run:
+with mlflow.start_run(run_name="logreg_baseline"):
     baseline = Pipeline([
         ("scale", StandardScaler()),
         ("clf", LogisticRegression(max_iter=1000, random_state=SEED)),
@@ -161,14 +162,15 @@ print({k: round(v, 4) for k, v in baseline_test.items()})
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## LightGBM: random hyperparameter search
-# MAGIC Each trial is a **nested MLflow run** under one parent run. Trials are scored on the validation set only. Early stopping picks the number of trees.
+# MAGIC ## LightGBM tuning
+# MAGIC Random search, one MLflow run per trial.
 
 # COMMAND ----------
 
 rng = np.random.default_rng(SEED)
 
-def sample_params():
+def sample_params() -> dict:
+    """Draw one random set of LightGBM parameters."""
     return {
         "num_leaves": int(rng.choice([15, 31, 63])),
         "learning_rate": float(np.exp(rng.uniform(np.log(0.02), np.log(0.15)))),
@@ -178,16 +180,17 @@ def sample_params():
         "reg_lambda": float(rng.uniform(0.0, 5.0)),
     }
 
-def fit_lgbm(params):
+def fit_lgbm(params: dict) -> lgb.LGBMClassifier:
+    """Fit LightGBM with early stopping on the validation set."""
     model = lgb.LGBMClassifier(
-        n_estimators=1000, subsample_freq=1, random_state=SEED, n_jobs=-1, verbose=-1, **params)
+        n_estimators=MAX_TREES, subsample_freq=1, random_state=SEED, n_jobs=-1, verbose=-1, **params)
     model.fit(
         X_train, y_train,
         eval_set=[(X_val, y_val)], eval_metric="auc",
-        callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(0)])
+        callbacks=[lgb.early_stopping(EARLY_STOPPING_ROUNDS, verbose=False), lgb.log_evaluation(0)])
     return model
 
-with mlflow.start_run(run_name="lgbm_tuning") as parent_run:
+with mlflow.start_run(run_name="lgbm_tuning"):
     mlflow.set_tag("model_type", "lightgbm")
     trials = []
     for i in range(N_TRIALS):
@@ -211,8 +214,8 @@ print(best_params)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Final model, business threshold and test evaluation
-# MAGIC The threshold is chosen on the **validation** set by minimising `5 x missed defaulters + 1 x false alarms`. The test set is used once, to report honest performance.
+# MAGIC ## Final model
+# MAGIC Fit, choose the threshold on validation data, evaluate on test.
 
 # COMMAND ----------
 
@@ -224,6 +227,7 @@ with mlflow.start_run(run_name="lgbm_final") as run:
     val_scores = model.predict_proba(X_val)[:, 1]
     test_scores = model.predict_proba(X_test)[:, 1]
 
+    # Threshold from validation scores; metrics from the test set
     threshold = best_threshold(y_val, val_scores)
     test_pred = (test_scores >= threshold).astype(int)
 
@@ -252,7 +256,7 @@ with mlflow.start_run(run_name="lgbm_final") as run:
     plt.show()
 
     # SHAP explainability on a test sample
-    sample = X_test.sample(n=min(2000, len(X_test)), random_state=SEED)
+    sample = X_test.sample(n=min(SHAP_SAMPLE_SIZE, len(X_test)), random_state=SEED)
     sv = shap.TreeExplainer(model).shap_values(sample)
     if isinstance(sv, list):
         sv = sv[1]
@@ -270,8 +274,8 @@ print({k: round(v, 4) for k, v in metrics.items()})
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Value of the business threshold
-# MAGIC Compare the expected cost at the default 0.5 cutoff with the cost-optimised cutoff.
+# MAGIC ### Threshold comparison
+# MAGIC Cost at 0.5 versus the tuned threshold.
 
 # COMMAND ----------
 
@@ -285,18 +289,20 @@ pd.DataFrame({
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Log the model and register it in Unity Catalog
-# MAGIC The model is wrapped as a small `pyfunc` that returns **probability of default**. This makes batch scoring (`spark_udf`) and Model Serving return the same simple output.
+# MAGIC ## Register the model
+# MAGIC Log with a signature and register in Unity Catalog.
 
 # COMMAND ----------
 
 class DefaultProbModel(mlflow.pyfunc.PythonModel):
     """Returns the probability of default for each row."""
     def load_context(self, context):
+        """Load the saved LightGBM model."""
         import joblib
         self.model = joblib.load(context.artifacts["model_path"])
 
     def predict(self, context, model_input, params=None):
+        """Return the probability of default for each row."""
         return self.model.predict_proba(model_input)[:, 1]
 
 model_file = f"{tempfile.mkdtemp()}/lgbm_model.joblib"
@@ -321,13 +327,13 @@ with mlflow.start_run(run_id=run_id):
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Set aliases
-# MAGIC * `challenger` always points to the newest version
-# MAGIC * `champion` is set automatically only for the very first version. After that, promotion is decided by the validation gate in `validate_and_promote`.
+# MAGIC ## Aliases
+# MAGIC `challenger` is the newest version; `champion` is set only for the first.
 
 # COMMAND ----------
 
 client = MlflowClient()
+# Find the version created by this run
 versions = [v for v in client.search_model_versions(f"name='{MODEL_NAME}'") if v.run_id == run_id]
 new_version = max(versions, key=lambda v: int(v.version)).version
 
@@ -347,7 +353,8 @@ print(f"Registered {MODEL_NAME} version {new_version}  |  test AUC {metrics['tes
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Results summary
+# MAGIC ## Results
+# MAGIC Baseline versus LightGBM.
 
 # COMMAND ----------
 
@@ -357,8 +364,3 @@ pd.DataFrame({
     "test_pr_auc": [baseline_test["test_pr_auc"], metrics["test_pr_auc"]],
     "test_ks": [baseline_test["test_ks"], metrics["test_ks"]],
 }).round(4)
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC **Next:** `batch_and_serving`, which scores all clients in batch with `spark_udf` and deploys a real-time endpoint (or the local fallback on Free Edition).

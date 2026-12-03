@@ -1,19 +1,7 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Validation Gate and Model Promotion
-# MAGIC **Project:** Credit card default prediction
-# MAGIC
-# MAGIC This notebook is the automated quality gate in the pipeline. It decides whether the newest model (`@challenger`) may replace the current production model (`@champion`).
-# MAGIC
-# MAGIC **Checks the challenger must pass**
-# MAGIC 1. Has a model signature
-# MAGIC 2. Has a decision threshold recorded
-# MAGIC 3. Test AUC above a minimum absolute level
-# MAGIC 4. Smoke test: loads from the registry and returns valid probabilities
-# MAGIC 5. **Beats the current champion's test AUC** (by at least `min_auc_improvement`)
-# MAGIC
-# MAGIC **If it passes:** `@champion` moves to the new version, the old champion keeps an `@previous_champion` alias (instant rollback), and the serving endpoint is updated.
-# MAGIC **Every decision** is appended to the `promotion_log` Delta table for auditing.
+# MAGIC # Validation Gate
+# MAGIC Promote the challenger only if it passes the checks and beats the champion.
 
 # COMMAND ----------
 
@@ -27,7 +15,7 @@ dbutils.library.restartPython()
 
 # MAGIC %md
 # MAGIC ## Configuration
-# MAGIC Widgets let the Job override these values without editing code.
+# MAGIC Widgets and names.
 
 # COMMAND ----------
 
@@ -53,6 +41,7 @@ SCHEMA = "credit"
 GOLD = f"{CATALOG}.{SCHEMA}.gold_features"
 MODEL_NAME = f"{CATALOG}.{SCHEMA}.default_model"
 LOG_TABLE = f"{CATALOG}.{SCHEMA}.promotion_log"
+SMOKE_TEST_ROWS = 200
 
 mlflow.set_registry_uri("databricks-uc")
 client = MlflowClient()
@@ -60,7 +49,8 @@ client = MlflowClient()
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Load challenger and champion
+# MAGIC ## Load models
+# MAGIC Challenger and champion versions with their test AUC.
 
 # COMMAND ----------
 
@@ -70,40 +60,42 @@ try:
 except Exception:
     champion = None
 
-def test_auc_of(version):
+def test_auc_of(version) -> float:
+    """Test AUC logged on the run behind a model version."""
     return float(client.get_run(version.run_id).data.metrics["test_auc"])
 
 cand_auc = test_auc_of(challenger)
 champ_auc = test_auc_of(champion) if champion else None
 
 print(f"Challenger: version {challenger.version}  test AUC {cand_auc:.4f}")
-print(f"Champion:   " + (f"version {champion.version}  test AUC {champ_auc:.4f}" if champion else "none yet"))
+print("Champion:   " + (f"version {champion.version}  test AUC {champ_auc:.4f}" if champion else "none yet"))
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Run the validation checks
+# MAGIC ## Validation checks
+# MAGIC Signature, threshold, minimum AUC and a smoke test.
 
 # COMMAND ----------
 
 checks = {}
 
-# 1. Signature present
+# Model has a signature
 info = mlflow.models.get_model_info(f"models:/{MODEL_NAME}/{challenger.version}")
 checks["has_signature"] = info.signature is not None
 
-# 2. Threshold recorded
+# Decision threshold is recorded
 checks["has_threshold_tag"] = "threshold" in challenger.tags
 
-# 3. Minimum absolute quality
+# AUC is above the minimum
 checks[f"test_auc_ge_{MIN_ABSOLUTE_AUC}"] = cand_auc >= MIN_ABSOLUTE_AUC
 
-# 4. Smoke test through the registry
+# Smoke test through the registry
 try:
     model = mlflow.pyfunc.load_model(f"models:/{MODEL_NAME}/{challenger.version}")
     cols = model.metadata.get_input_schema().input_names()
     sample = (spark.table(GOLD).select(*[F.col(c).cast("double").alias(c) for c in cols])
-              .limit(200).toPandas())
+              .limit(SMOKE_TEST_ROWS).toPandas())
     probs = np.asarray(model.predict(sample), dtype=float)
     checks["smoke_test_valid_probabilities"] = bool(
         len(probs) == len(sample) and not np.isnan(probs).any()
@@ -118,6 +110,7 @@ display(pd.DataFrame({"check": list(checks.keys()), "passed": list(checks.values
 
 # MAGIC %md
 # MAGIC ## Decision
+# MAGIC Skipped, rejected or promoted.
 
 # COMMAND ----------
 
@@ -140,7 +133,8 @@ print(f"Decision: {decision.upper()}  |  {reason}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Act on the decision
+# MAGIC ## Apply the decision
+# MAGIC Move aliases and update the endpoint if promoted.
 
 # COMMAND ----------
 
@@ -181,7 +175,8 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Write the audit log
+# MAGIC ## Audit log
+# MAGIC Append the decision to `promotion_log`.
 
 # COMMAND ----------
 
@@ -216,8 +211,3 @@ except Exception as e:
 
 if FAIL_IF_NOT_PROMOTED and decision == "rejected":
     raise Exception(f"Validation gate failed: {reason}")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC **Next:** the Job definition (`resources/credit_pipeline.yml`) chains `data_prep`, `train_model`, `validate_and_promote` and `batch_and_serving`, and `databricks.yml` deploys it as an Asset Bundle.
