@@ -1,4 +1,3 @@
-# Databricks notebook source
 # MAGIC %md
 # MAGIC # Drift Monitoring and Fairness
 # MAGIC Simulate drift, compute PSI and KS, apply a retraining rule and audit fairness.
