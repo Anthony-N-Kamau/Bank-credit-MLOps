@@ -4,7 +4,7 @@ A beginner-friendly MLOps project. It predicts which credit card clients are lik
 
 **Tools:** Databricks, PySpark, Delta Lake, MLflow, LightGBM, scikit-learn, SHAP
 
-**Data:** [UCI "Default of Credit Card Clients"](https://archive.ics.uci.edu/dataset/350/default+of+credit+card+clients), 30,000 clients from Taiwan (2005).
+**Data:** [UCI "Default of Credit Card Clients"](https://archive.ics.uci.edu/dataset/350/default+of+credit+card+clients), 30,000 clients from Taiwan.
 
 ## The idea in plain English
 
